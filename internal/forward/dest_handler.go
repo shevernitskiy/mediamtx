@@ -199,12 +199,6 @@ func (h *DestHandler) setPos(pos int) {
 	h.Pos = pos
 }
 
-func (h *DestHandler) getPos() int {
-	h.mutex.RLock()
-	defer h.mutex.RUnlock()
-	return h.Pos
-}
-
 // Log implements logger.Writer.
 func (h *DestHandler) Log(level logger.Level, format string, args ...any) {
 	id := hex.EncodeToString(h.uuid[:4])
