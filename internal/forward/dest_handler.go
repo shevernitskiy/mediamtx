@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/bluenviron/mediamtx/internal/asc"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	forwardmoq "github.com/bluenviron/mediamtx/internal/forward/moq"
@@ -66,7 +67,15 @@ func resolveDest(dest string, pathName string, matches []string) string {
 	return out
 }
 
-func destType(dest string) defs.APIForwardDestType {
+func destType(dest conf.ForwardDest) defs.APIForwardDestType {
+	if dest.ASCURL != "" {
+		return defs.APIForwardDestTypeRTMP
+	}
+
+	return destTypeFromURL(dest.Dest)
+}
+
+func destTypeFromURL(dest string) defs.APIForwardDestType {
 	switch {
 	case strings.HasPrefix(dest, "rtmp://"), strings.HasPrefix(dest, "rtmps://"):
 		return defs.APIForwardDestTypeRTMP
@@ -90,7 +99,15 @@ func destType(dest string) defs.APIForwardDestType {
 	}
 }
 
-func destProtocol(dest string) defs.APIForwardDestProtocol { //nolint:staticcheck
+func destProtocol(dest conf.ForwardDest) defs.APIForwardDestProtocol { //nolint:staticcheck
+	if dest.ASCURL != "" {
+		return defs.APIForwardDestProtocolRTMPS
+	}
+
+	return destProtocolFromURL(dest.Dest)
+}
+
+func destProtocolFromURL(dest string) defs.APIForwardDestProtocol { //nolint:staticcheck
 	switch {
 	case strings.HasPrefix(dest, "rtmp://"):
 		return defs.APIForwardDestProtocolRTMP
@@ -132,6 +149,7 @@ type DestHandler struct {
 	UDPMaxPayloadSize int
 	PathName          string
 	Matches           []string
+	ASCStore          *asc.Store
 	Parent            logger.Writer
 
 	ctx       context.Context
@@ -152,8 +170,8 @@ type DestHandler struct {
 func (h *DestHandler) initialize() {
 	h.uuid = uuid.New()
 	h.created = time.Now()
-	h.typ = destType(h.Conf.Dest)
-	h.protocol = destProtocol(h.Conf.Dest)
+	h.typ = destType(h.Conf)
+	h.protocol = destProtocol(h.Conf)
 	h.state = defs.APIForwardDestStateIdle
 }
 
@@ -190,8 +208,12 @@ func (h *DestHandler) getPos() int {
 // Log implements logger.Writer.
 func (h *DestHandler) Log(level logger.Level, format string, args ...any) {
 	id := hex.EncodeToString(h.uuid[:4])
+	h.mutex.RLock()
+	proto := h.protocol
+	pos := h.Pos
+	h.mutex.RUnlock()
 	h.Parent.Log(level, "[%s dest %d %s] "+format,
-		append([]any{strings.ToUpper(string(h.protocol)), h.getPos(), id}, args...)...)
+		append([]any{strings.ToUpper(string(proto)), pos, id}, args...)...)
 }
 
 func (h *DestHandler) run(strm *stream.Stream) {
@@ -203,13 +225,19 @@ func (h *DestHandler) run(strm *stream.Stream) {
 		h.mutex.Unlock()
 	}()
 
+	if h.Conf.ASCURL != "" {
+		h.runASC(strm)
+		return
+	}
+
 	for {
 		h.mutex.Lock()
 		h.state = defs.APIForwardDestStateForwarding
 		h.lastError = ""
 		h.mutex.Unlock()
 
-		err := h.runOnce(strm)
+		resolvedDest := resolveDest(h.Conf.Dest, h.PathName, h.Matches)
+		_, err := h.runOnceWithCancel(strm, resolvedDest, "", nil)
 		if errors.Is(err, errTerminated) {
 			return
 		}
@@ -231,9 +259,101 @@ func (h *DestHandler) run(strm *stream.Stream) {
 	}
 }
 
-func (h *DestHandler) runOnce(strm *stream.Stream) error {
-	resolvedDest := resolveDest(h.Conf.Dest, h.PathName, h.Matches)
+func (h *DestHandler) runASC(strm *stream.Stream) {
+	waitingLogged := false
+	wasForwarding := false
 
+	for {
+		if h.ASCStore == nil {
+			h.Log(logger.Warn, "ASC store is not available")
+			<-h.ctx.Done()
+			return
+		}
+
+		entry, ok, waitCh, cancelWatch := h.ASCStore.Watch(h.PathName, h.Conf)
+		if !ok {
+			h.mutex.Lock()
+			h.state = defs.APIForwardDestStateIdle
+			h.lastError = ""
+			h.mutex.Unlock()
+
+			if !waitingLogged {
+				if wasForwarding {
+					h.Log(logger.Info, "ASC configuration cleared, waiting for new configuration")
+				} else {
+					h.Log(logger.Info, "waiting for ASC configuration")
+				}
+				waitingLogged = true
+			}
+			wasForwarding = false
+
+			select {
+			case <-waitCh:
+				cancelWatch()
+				continue
+			case <-h.ctx.Done():
+				cancelWatch()
+				return
+			}
+		}
+
+		if wasForwarding {
+			h.Log(logger.Info, "ASC configuration updated, reconnecting")
+		}
+		waitingLogged = false
+		wasForwarding = true
+
+		h.mutex.Lock()
+		h.protocol = destProtocolFromURL(entry.URL)
+		h.state = defs.APIForwardDestStateForwarding
+		h.lastError = ""
+		h.mutex.Unlock()
+
+		superseded, err := h.runOnceWithCancel(strm, entry.URL, entry.ConfigID, waitCh)
+		cancelWatch()
+
+		if errors.Is(err, errTerminated) {
+			return
+		}
+		if superseded {
+			continue
+		}
+
+		wasForwarding = false
+
+		h.mutex.Lock()
+		h.state = defs.APIForwardDestStateError
+		h.lastError = err.Error()
+		h.mutex.Unlock()
+
+		h.Log(logger.Error, err.Error())
+
+		newEntry, newOk, retryWaitCh, cancelRetryWatch := h.ASCStore.Watch(h.PathName, h.Conf)
+		if !newOk || newEntry.Generation != entry.Generation {
+			cancelRetryWatch()
+			continue
+		}
+		timer := time.NewTimer(retryPause)
+		select {
+		case <-timer.C:
+			cancelRetryWatch()
+		case <-retryWaitCh:
+			timer.Stop()
+			cancelRetryWatch()
+		case <-h.ctx.Done():
+			timer.Stop()
+			cancelRetryWatch()
+			return
+		}
+	}
+}
+
+func (h *DestHandler) runOnceWithCancel(
+	strm *stream.Stream,
+	resolvedDest string,
+	ascConfigID string,
+	supersedeCh <-chan struct{},
+) (bool, error) {
 	var dest Dest
 
 	switch h.typ {
@@ -293,7 +413,14 @@ func (h *DestHandler) runOnce(strm *stream.Stream) error {
 		panic("should not happen")
 	}
 
-	h.Log(logger.Info, "forwarding to '%s'", destURLForLog(resolvedDest))
+	switch {
+	case h.Conf.ASCURL != "" && ascConfigID != "":
+		h.Log(logger.Info, "forwarding to '%s' (ASC config_id=%s)", destURLForLog(resolvedDest), ascConfigID)
+	case h.Conf.ASCURL != "":
+		h.Log(logger.Info, "forwarding to '%s' (ASC)", destURLForLog(resolvedDest))
+	default:
+		h.Log(logger.Info, "forwarding to '%s'", destURLForLog(resolvedDest))
+	}
 
 	h.mutex.Lock()
 	h.activeDest = dest
@@ -315,12 +442,20 @@ func (h *DestHandler) runOnce(strm *stream.Stream) error {
 	select {
 	case err := <-errChan:
 		destCtxCancel()
-		return err
+		return false, err
+
+	case <-supersedeCh:
+		destCtxCancel()
+		<-errChan //nolint:errcheck
+		if h.ctx.Err() != nil {
+			return false, errTerminated
+		}
+		return true, nil
 
 	case <-h.ctx.Done():
 		destCtxCancel()
 		<-errChan //nolint:errcheck
-		return errTerminated
+		return false, errTerminated
 	}
 }
 
